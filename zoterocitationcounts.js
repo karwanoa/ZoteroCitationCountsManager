@@ -21,6 +21,20 @@ ZoteroCitationCounts = {
 
     this.APIs = [
       {
+        key: "best",
+        name: "Best Count (All Sources)",
+        useDoi: true,
+        useArxiv: true,
+        methods: {},
+      },
+      {
+        key: "googlescholar",
+        name: "Google Scholar",
+        useDoi: true,
+        useArxiv: true,
+        methods: {},
+      },
+      {
         key: "crossref",
         name: "Crossref",
         useDoi: true,
@@ -70,11 +84,14 @@ ZoteroCitationCounts = {
     try {
       const extraFieldLines = (item.getField("extra") || "")
         .split("\n")
-        .filter((line) => /^Citations(?:\s*\([^)]*\))?:|^\d+\s+citations/i.test(line));
+        .filter((line) => /^Citations(?:\s*\([^)]*\))?:|^\d+\s+citations\b/i.test(line));
 
       if (!extraFieldLines.length) return "-";
-      const match = extraFieldLines[0].match(/(\d+)/);
-      return match ? match[1] : "-";
+      const firstLine = extraFieldLines[0].trim();
+      const kvMatch = firstLine.match(/^Citations(?:\s*\([^)]*\))?:\s*(\d+)/i);
+      if (kvMatch) return kvMatch[1];
+      const stdMatch = firstLine.match(/^(\d+)\s+citations\b/i);
+      return stdMatch ? stdMatch[1] : "-";
     } catch (e) {
       return "-";
     }
@@ -319,14 +336,21 @@ ZoteroCitationCounts = {
     const pwItem = progressWindowItems[currentItemIndex];
 
     try {
-      const [count, source] = await this._retrieveCitationCount(
-        item,
-        api.name,
-        api.useDoi,
-        api.useArxiv,
-        api.methods.urlBuilder,
-        api.methods.responseCallback
-      );
+      let count, source;
+      if (api.key === "best") {
+        [count, source] = await this._retrieveBestCitationCount(item);
+      } else if (api.key === "googlescholar") {
+        [count, source] = await this._retrieveGoogleScholarCount(item);
+      } else {
+        [count, source] = await this._retrieveCitationCount(
+          item,
+          api.name,
+          api.useDoi,
+          api.useArxiv,
+          api.methods.urlBuilder,
+          api.methods.responseCallback
+        );
+      }
 
       await this._setCitationCount(item, source, count);
       try {
@@ -352,11 +376,7 @@ ZoteroCitationCounts = {
   },
 
   _setCitationCount: async function (item, source, count) {
-    const escapedSource = source.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = new RegExp(
-      `^Citations(?:\\s*\\(${escapedSource}\\))?:|^\\d+\\s+citations\\s*\\(${escapedSource}\\)`,
-      "i"
-    );
+    const pattern = /^(?:Citations(?:\s*\([^)]*\))?:|\d+\s+citations\b)/i;
     const extraFieldLines = (item.getField("extra") || "")
       .split("\n")
       .filter((line) => line.trim() !== "" && !pattern.test(line));
@@ -447,17 +467,165 @@ ZoteroCitationCounts = {
     }
   },
 
+  _normalizeTitle: function (s) {
+    return (s || "")
+      .toLowerCase()
+      .replace(/\[(?:pdf|html|citation|book|c)\]/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&[a-z0-9#]+;/gi, " ")
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  },
+
+  _isStrictTitleMatch: function (queryTitle, candidateTitle) {
+    const qNorm = this._normalizeTitle(queryTitle);
+    const cNorm = this._normalizeTitle(candidateTitle);
+    if (!qNorm || !cNorm) return false;
+    if (qNorm === cNorm) return true;
+
+    const qTokens = Array.from(new Set(qNorm.split(" ").filter((w) => w.length >= 3)));
+    const cTokens = Array.from(new Set(cNorm.split(" ").filter((w) => w.length >= 3)));
+    if (qTokens.length === 0 || cTokens.length === 0) return false;
+
+    const qSet = new Set(qTokens);
+    const cSet = new Set(cTokens);
+
+    // Every distinctive subject/domain token in the query title must appear in the candidate title
+    const genericAcademicWords = new Set([
+      "the", "and", "for", "with", "from", "into", "over", "upon",
+      "comprehensive", "study", "machine", "learning", "deep", "methods", "method",
+      "sentiment", "analysis", "text", "texts", "using", "based", "approach",
+      "approaches", "model", "models", "review", "survey", "classification",
+      "detection", "data", "system", "framework", "application", "applications",
+      "techniques", "technique", "comparative", "evaluation", "empirical", "novel"
+    ]);
+    const distinctiveTokens = qTokens.filter((w) => w.length >= 4 && !genericAcademicWords.has(w));
+    for (const dw of distinctiveTokens) {
+      if (!cSet.has(dw)) return false;
+    }
+
+    const forwardMatches = qTokens.filter((w) => cSet.has(w)).length;
+    const backwardMatches = cTokens.filter((w) => qSet.has(w)).length;
+    const forwardRatio = forwardMatches / qTokens.length;
+    const backwardRatio = backwardMatches / cTokens.length;
+
+    return forwardRatio >= 0.9 && backwardRatio >= 0.85;
+  },
+
+  _retrieveGoogleScholarCount: async function (item) {
+    const title = (item.getField("title") || "").trim();
+    if (!title) {
+      throw new Error("citationcounts-progresswindow-error-no-citation-count");
+    }
+
+    const reqHeaders = {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.5",
+    };
+
+    // 1. Check Google Scholar Author Profile first (reads exact verified citation count from gsc_a_tr table)
+    const scholarUsersRaw = (this.getPref("googleScholarUser") || "m0m0H_kAAAAJ").trim();
+    const scholarUserIds = scholarUsersRaw
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    for (const userId of scholarUserIds) {
+      try {
+        const profileUrl = `https://scholar.google.com/citations?user=${encodeURIComponent(userId)}&hl=en&cstart=0&pagesize=100`;
+        const profRes = await fetch(profileUrl, { headers: reqHeaders });
+        if (profRes.ok) {
+          const profHtml = await profRes.text();
+          const rows = profHtml.split(/class=["']gsc_a_tr["']/i).slice(1);
+          for (const row of rows) {
+            const rowTitleRaw = row.match(/class=["']gsc_a_at["'][^>]*>([\s\S]*?)<\/a>/i)?.[1] || "";
+            if (this._isStrictTitleMatch(title, rowTitleRaw)) {
+              const countStr = row.match(/class=["']gsc_a_ac[^"']*["'][^>]*>(\d+)<\/a>/i)?.[1];
+              const count = countStr ? parseInt(countStr, 10) : 0;
+              if (Number.isInteger(count) && count >= 0) {
+                return [count, "Google Scholar/Profile"];
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback to Google Scholar general search with strict bidirectional title verification
+    const searchQueries = [`"${title}"`, title];
+    for (const q of searchQueries) {
+      const url = `https://scholar.google.com/scholar?hl=en&as_sdt=0%2C5&q=${encodeURIComponent(q)}`;
+      let html = "";
+      try {
+        const res = await fetch(url, { headers: reqHeaders });
+        if (!res.ok) continue;
+        html = await res.text();
+      } catch (_) {
+        continue;
+      }
+
+      const blocks = html.split("gs_r gs_or").slice(1);
+      for (const block of blocks) {
+        const h3Raw = block.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i)?.[1] || "";
+        if (this._isStrictTitleMatch(title, h3Raw)) {
+          const citedMatch = block.match(/Cited by (\d+)/i);
+          const count = citedMatch ? parseInt(citedMatch[1], 10) : 0;
+          return [count, "Google Scholar/title"];
+        }
+      }
+    }
+
+    throw new Error("citationcounts-progresswindow-error-no-citation-count");
+  },
+
+  _retrieveBestCitationCount: async function (item) {
+    let bestCount = -1;
+    let bestSource = "";
+    const candidates = this.APIs.filter((a) => a.key !== "best" && a.key !== "inspire");
+
+    for (const candidate of candidates) {
+      try {
+        let count, source;
+        if (candidate.key === "googlescholar") {
+          [count, source] = await this._retrieveGoogleScholarCount(item);
+        } else {
+          [count, source] = await this._retrieveCitationCount(
+            item,
+            candidate.name,
+            candidate.useDoi,
+            candidate.useArxiv,
+            candidate.methods.urlBuilder,
+            candidate.methods.responseCallback,
+            false
+          );
+        }
+        if (Number.isInteger(count) && count > bestCount) {
+          bestCount = count;
+          bestSource = source;
+        }
+      } catch (_) {}
+    }
+
+    if (bestCount >= 0) {
+      return [bestCount, bestSource];
+    }
+    throw new Error("citationcounts-progresswindow-error-no-citation-count");
+  },
+
   _retrieveCitationCount: async function (
     item,
     apiName,
     useDoi,
     useArxiv,
     urlFunction,
-    requestCallback
+    requestCallback,
+    allowGoogleScholarFallback = true
   ) {
     let errorMessage = "";
     let doiField = false;
     let arxivField = false;
+    let zeroFallbackCandidate = null;
     const useTitleFallback = Boolean(this.getPref("useTitleFallback"));
 
     if (useDoi) {
@@ -467,12 +635,17 @@ ZoteroCitationCounts = {
           urlFunction(doiField, "doi"),
           requestCallback
         );
-        return [count, `${apiName}/DOI`];
+        if (count > 0 || !useTitleFallback) {
+          return [count, `${apiName}/DOI`];
+        }
+        // When DOI returns 0 (e.g. publisher did not deposit structured references in Crossref),
+        // keep 0 as fallback and check Title Search / Google Scholar for non-zero citations
+        zeroFallbackCandidate = [0, `${apiName}/DOI`];
       } catch (error) {
         errorMessage = error.message;
       }
 
-      if (!useArxiv && !(useTitleFallback && apiName === "Crossref")) {
+      if (!useArxiv && !useTitleFallback && !zeroFallbackCandidate) {
         throw new Error(errorMessage);
       }
     }
@@ -485,26 +658,44 @@ ZoteroCitationCounts = {
           urlFunction(arxivField, "arxiv"),
           requestCallback
         );
-        return [count, `${apiName}/arXiv`];
+        if (count > 0 || !zeroFallbackCandidate) {
+          return [count, `${apiName}/arXiv`];
+        }
       } catch (error) {
         errorMessage = error.message;
       }
 
-      if (useTitleFallback && apiName === "Crossref") {
-        try {
-          const title = (item.getField("title") || "").trim();
-          if (title) {
-            const count = await this._sendRequest(
-              this._crossrefUrlByTitle(title),
-              this._crossrefCallbackByTitle
-            );
-            return [count, `${apiName}/title`];
+      if (useTitleFallback) {
+        if (allowGoogleScholarFallback) {
+          try {
+            const [gsCount, gsSource] = await this._retrieveGoogleScholarCount(item);
+            if (gsCount > 0) {
+              return [gsCount, `${apiName} → ${gsSource}`];
+            }
+          } catch (_) {}
+        }
+
+        if (apiName === "Crossref") {
+          try {
+            const title = (item.getField("title") || "").trim();
+            if (title) {
+              const count = await this._sendRequest(
+                this._crossrefUrlByTitle(title),
+                (res) => this._crossrefCallbackByTitle(res, title)
+              );
+              if (count > 0 || !zeroFallbackCandidate) {
+                return [count, `${apiName}/title`];
+              }
+            }
+          } catch (err) {
+            errorMessage = err.message;
           }
-        } catch (err) {
-          errorMessage = err.message;
         }
       }
 
+      if (zeroFallbackCandidate) {
+        return zeroFallbackCandidate;
+      }
       if (useDoi && !doiField && !arxivField) {
         throw new Error("citationcounts-progresswindow-error-no-doi-or-arxiv");
       }
@@ -514,15 +705,30 @@ ZoteroCitationCounts = {
       throw new Error(errorMessage);
     }
 
-    if (useTitleFallback && apiName === "Crossref") {
-      const title = (item.getField("title") || "").trim();
-      if (title) {
-        const count = await this._sendRequest(
-          this._crossrefUrlByTitle(title),
-          this._crossrefCallbackByTitle
-        );
-        return [count, `${apiName}/title`];
+    if (useTitleFallback) {
+      if (allowGoogleScholarFallback) {
+        try {
+          const [gsCount, gsSource] = await this._retrieveGoogleScholarCount(item);
+          if (gsCount > 0) {
+            return [gsCount, `${apiName} → ${gsSource}`];
+          }
+        } catch (_) {}
       }
+
+      if (apiName === "Crossref") {
+        const title = (item.getField("title") || "").trim();
+        if (title) {
+          const count = await this._sendRequest(
+            this._crossrefUrlByTitle(title),
+            (res) => this._crossrefCallbackByTitle(res, title)
+          );
+          return [count, `${apiName}/title`];
+        }
+      }
+    }
+
+    if (zeroFallbackCandidate) {
+      return zeroFallbackCandidate;
     }
 
     throw new Error(errorMessage || "citationcounts-internal-error");
@@ -546,8 +752,16 @@ ZoteroCitationCounts = {
     return `https://api.crossref.org/works?query.title=${encodeURIComponent(title)}&rows=1`;
   },
 
-  _crossrefCallbackByTitle: function (response) {
-    return response?.message?.items?.[0]?.["is-referenced-by-count"];
+  _crossrefCallbackByTitle: function (response, expectedTitle) {
+    const firstItem = response?.message?.items?.[0];
+    if (!firstItem) {
+      throw new Error("citationcounts-progresswindow-error-no-citation-count");
+    }
+    const candidateTitle = Array.isArray(firstItem.title) ? firstItem.title[0] : "";
+    if (expectedTitle && !this._isStrictTitleMatch(expectedTitle, candidateTitle)) {
+      throw new Error("citationcounts-progresswindow-error-no-citation-count");
+    }
+    return firstItem["is-referenced-by-count"];
   },
 
   _inspireUrl: function (id, type) {

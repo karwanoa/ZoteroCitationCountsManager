@@ -6,7 +6,7 @@ window.ZoteroCitationCounts_Prefs = {
     );
     if (!radiogroup) return;
     const currentPref =
-      Zotero.Prefs.get("extensions.citationcounts.autoretrieve", true) || "crossref";
+      Zotero.Prefs.get("extensions.citationcounts.autoretrieve", true) || "best";
     radiogroup.value = currentPref;
   },
 };

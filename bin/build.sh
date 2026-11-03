@@ -2,7 +2,7 @@
 set -e
 
 cd "$(dirname "$0")/.."
-version='2.3.0'
+version='2.4.2'
 outfile="zoterocitationcountsmanager-${version}-zotero10.xpi"
 
 rm -f "${outfile}"

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Citation Counts Manager",
-  "version": "2.3.0",
+  "version": "2.4.2",
   "description": "Enhanced Citation Counts Manager for Zotero (7.0 – 10.*)",
   "author": "karwanoa & Contributors",
   "homepage_url": "https://github.com/karwanoa/ZoteroCitationCountsManager",
